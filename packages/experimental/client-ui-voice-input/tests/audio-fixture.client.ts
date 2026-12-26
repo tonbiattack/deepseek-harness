@@ -7,8 +7,14 @@ import { Recording } from '../src/client/audio.ts'
  * @param options - device failures or an empty final recording.
  * @returns the recording, device controls, and resource observations.
  */
-export function captureFixture(options: { empty?: boolean; recorderError?: boolean; constructError?: boolean } = {}) {
-  const trackStop = vi.fn(), close = vi.fn(async () => {}), disposed = vi.fn()
+export function captureFixture(options: {
+  empty?: boolean
+  recorderError?: boolean
+  constructError?: boolean
+  enumerateDevices?: () => Promise<readonly MediaDeviceInfo[]>
+  labels?: readonly string[]
+} = {}) {
+  const close = vi.fn(async () => {}), disposed = vi.fn()
   const decoding = vi.fn(async (_data: ArrayBuffer) => ({ duration: 2 }))
   const rendering = vi.fn(async () => ({ getChannelData: () => new Float32Array([0.5, -0.5]) }))
   let failRecorder: () => void
@@ -36,18 +42,28 @@ export function captureFixture(options: { empty?: boolean; recorderError?: boole
   const offline = vi.fn(function Offline(_channels: number, _frames: number, _rate: number) {
     return { destination: {}, createBufferSource: () => ({ buffer: null, connect() {}, start() {} }), startRendering: rendering }
   })
-  const track = new EventTarget()
-  const audioTrack = Object.assign(track, { stop: trackStop, label: 'Fixture microphone',
-    getSettings: (): MediaTrackSettings => ({ groupId: 'fixture-input' }) })
-  const stream = { getTracks: () => [audioTrack], getAudioTracks: () => [audioTrack] }
-  const getUserMedia = vi.fn(async (_constraints: MediaStreamConstraints) => stream)
-  vi.stubGlobal('navigator', { mediaDevices: { getUserMedia } })
+  const signals = (options.labels ?? ['Fixture microphone']).map((label) => {
+    const stop = vi.fn()
+    const audioTrack = Object.assign(new EventTarget(), { stop, label,
+      getSettings: (): MediaTrackSettings => ({ groupId: 'fixture-input' }) })
+    return { audioTrack, stop, stream: { getTracks: () => [audioTrack], getAudioTracks: () => [audioTrack] } }
+  })
+  let acquisition = 0
+  const getUserMedia = vi.fn(async (_constraints: MediaStreamConstraints) => {
+    const chosen = signals[Math.min(acquisition++, signals.length - 1)]!
+    return chosen.stream
+  })
+  vi.stubGlobal('navigator', { mediaDevices: { getUserMedia,
+    ...(options.enumerateDevices ? { enumerateDevices: options.enumerateDevices } : {}) } })
   vi.stubGlobal('MediaRecorder', Recorder)
   vi.stubGlobal('AudioContext', function Audio() { return { state: 'running', close, decodeAudioData: decoding,
     createMediaStreamSource: () => ({ connect: vi.fn() }),
     createAnalyser: () => ({ fftSize: 256, getFloatTimeDomainData: (buffer: Float32Array) => { buffer.fill(0.25) } }),
   } })
   vi.stubGlobal('OfflineAudioContext', offline)
-  return { recording: new Recording(disposed), getUserMedia, stream, track, trackStop, close, disposed, decoding, rendering, offline,
+  const first = signals[0]!
+  return { recording: new Recording(disposed), getUserMedia, stream: first.stream, track: first.audioTrack,
+    streams: signals.map(signal => signal.stream), trackStop: first.stop, stops: signals.map(signal => signal.stop),
+    close, disposed, decoding, rendering, offline,
     failRecorder: () => { failRecorder() } }
 }

@@ -5,6 +5,24 @@ export class RecordingError extends Error {
   constructor(readonly kind: 'unavailable' | 'permission' | 'empty' | 'cancelled' | 'interrupted' | 'deviceMissing') { super(kind); this.name = 'RecordingError' }
 }
 
+const BLUETOOTH_LABEL = /bluetooth/i
+
+/**
+ * Resolve a safe exact input for the system default when the default input is Bluetooth.
+ * @param inputs - enumerated audio inputs.
+ * @returns a non-Bluetooth input id, or an empty string to keep the system default.
+ */
+function avoidBluetoothDefault(inputs: readonly MediaDeviceInfo[]): string {
+  const system = inputs.find(device => device.deviceId === 'default')
+  const communications = inputs.find(device => device.deviceId === 'communications')
+  const physical = system?.groupId ? inputs.find(device => device.groupId === system.groupId
+    && device.deviceId !== 'default' && device.deviceId !== 'communications') : undefined
+  if (![physical?.label, system?.label, communications?.label].some(label => label && BLUETOOTH_LABEL.test(label))) return ''
+  const alternatives = inputs.filter(device => device.deviceId !== '' && device.deviceId !== 'default'
+    && !BLUETOOTH_LABEL.test(device.label))
+  return (alternatives.find(device => device.deviceId !== 'communications') || alternatives[0])?.deviceId ?? ''
+}
+
 /**
  * Encode mono floating-point samples as the canonical PCM16 WAV accepted by the Host.
  * @param samples - native-resampled 16 kHz mono samples.
@@ -58,16 +76,53 @@ export class Recording {
   async preview(onError?: (error: RecordingError) => void): Promise<void> {
     const devices = (navigator as Partial<Navigator>).mediaDevices
     if (!devices) throw new RecordingError('unavailable')
-    let stream: MediaStream
-    try {
-      stream = await devices.getUserMedia({ audio: { echoCancellation: true, noiseSuppression: true,
-        ...(this.deviceId === '' ? {} : { deviceId: { exact: this.deviceId } }) }, video: false })
-    } catch (error) {
-      if (error instanceof DOMException) {
-        if (error.name === 'NotAllowedError') throw new RecordingError('permission')
-        if (error.name === 'NotFoundError' || error.name === 'OverconstrainedError') throw new RecordingError('deviceMissing')
+    const enumerate = (devices as Partial<MediaDevices>).enumerateDevices
+    const cancelled = (): boolean => this.lifetime.signal.aborted
+    let deviceId = this.deviceId
+    const acquire = async (id: string): Promise<MediaStream> => {
+      try {
+        return await devices.getUserMedia({ audio: { echoCancellation: true, noiseSuppression: true,
+          ...(id === '' ? {} : { deviceId: { exact: id } }) }, video: false })
+      } catch (error) {
+        if (error instanceof DOMException) {
+          if (error.name === 'NotAllowedError') throw new RecordingError('permission')
+          if (error.name === 'NotFoundError' || error.name === 'OverconstrainedError') throw new RecordingError('deviceMissing')
+        }
+        throw error
       }
-      throw error
+    }
+    if (deviceId === '' && enumerate) {
+      try {
+        const inputs = (await enumerate.call(devices)).filter(device => device.kind === 'audioinput')
+        deviceId = avoidBluetoothDefault(inputs)
+      } catch (_error) {
+        // Enumeration failure keeps the system default input.
+      }
+    }
+    let stream = await acquire(deviceId)
+    // Labels may be hidden before permission; re-check the acquired track after the grant.
+    if (deviceId === '' && enumerate
+      && BLUETOOTH_LABEL.test(stream.getAudioTracks()[0]?.label ?? '')) {
+      try {
+        const inputs = (await enumerate.call(devices)).filter(device => device.kind === 'audioinput')
+        const alternative = avoidBluetoothDefault(inputs)
+        if (alternative !== '' && !cancelled()) {
+          const fallback = await acquire(alternative)
+          if (cancelled()) {
+            fallback.getTracks().forEach((track) => { track.stop() })
+            throw new RecordingError('cancelled')
+          }
+          stream.getTracks().forEach((track) => { track.stop() })
+          deviceId = alternative
+          stream = fallback
+        }
+      } catch (error) {
+        if (error instanceof RecordingError && error.kind === 'cancelled') {
+          stream.getTracks().forEach((track) => { track.stop() })
+          throw error
+        }
+        // A race during the fallback keeps the acquired system-default stream.
+      }
     }
     if (this.lifetime.signal.aborted) { stream.getTracks().forEach((track) => { track.stop() }); throw new RecordingError('cancelled') }
     this.stream = stream

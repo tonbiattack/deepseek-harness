@@ -179,6 +179,152 @@ it('preserves browser device-busy errors', async () => {
   try { await expect(b.recording.preview()).rejects.toBe(error) } finally { await b.recording.dispose() }
 })
 
+function input(deviceId: string, label: string, groupId = ''): MediaDeviceInfo {
+  return { deviceId, groupId, kind: 'audioinput', label,
+    toJSON: () => ({ deviceId, groupId, kind: 'audioinput', label }) }
+}
+
+it('resolves the system default to a non-Bluetooth input when enumeration exposes labels', async () => {
+  const b = captureFixture({ labels: ['USB microphone'], enumerateDevices: async () => [
+    input('default', 'Headset (Bluetooth)', 'bt'),
+    input('communications', 'Communications - Headset (Bluetooth)', 'bt'),
+    input('bt-mic', 'Headset (Bluetooth)', 'bt'),
+    input('usb-mic', 'USB microphone', 'usb'),
+    input('built-in', 'Built-in microphone', 'built-in'),
+  ] })
+  try {
+    await b.recording.preview()
+    expect(b.getUserMedia).toHaveBeenCalledExactlyOnceWith({ audio: { deviceId: { exact: 'usb-mic' },
+      echoCancellation: true, noiseSuppression: true }, video: false })
+  } finally { await b.recording.dispose() }
+})
+
+it('resolves to a non-Bluetooth input when the communications default is Bluetooth', async () => {
+  const b = captureFixture({ labels: ['USB microphone'], enumerateDevices: async () => [
+    input('default', 'USB microphone', 'usb'),
+    input('communications', 'Communications - Headset (Bluetooth)', 'bt'),
+    input('bt-mic', 'Headset (Bluetooth)', 'bt'),
+    input('usb-mic', 'USB microphone', 'usb'),
+  ] })
+  try {
+    await b.recording.preview()
+    expect(b.getUserMedia).toHaveBeenCalledExactlyOnceWith({ audio: { deviceId: { exact: 'usb-mic' },
+      echoCancellation: true, noiseSuppression: true }, video: false })
+  } finally { await b.recording.dispose() }
+})
+
+it('keeps the system default when it is not Bluetooth', async () => {
+  const b = captureFixture({ enumerateDevices: async () => [
+    input('default', 'Default - USB microphone', 'usb'),
+    input('communications', 'Communications - USB microphone', 'usb'),
+    input('usb-mic', 'USB microphone', 'usb'),
+  ] })
+  try {
+    await b.recording.preview()
+    expect(b.getUserMedia).toHaveBeenCalledExactlyOnceWith({ audio: { echoCancellation: true,
+      noiseSuppression: true }, video: false })
+  } finally { await b.recording.dispose() }
+})
+
+it('switches from a Bluetooth default after permission reveals the acquired track label', async () => {
+  const enumerateDevices = vi.fn(async () => [] as MediaDeviceInfo[])
+  const b = captureFixture({ labels: ['Headset (Bluetooth)', 'USB microphone'] })
+  enumerateDevices.mockResolvedValueOnce([input('default', '', '')])
+    .mockResolvedValue([input('default', 'Headset (Bluetooth)', 'bt'), input('usb-mic', 'USB microphone', 'usb')])
+  vi.stubGlobal('navigator', { mediaDevices: { getUserMedia: b.getUserMedia, enumerateDevices } })
+  try {
+    await b.recording.preview()
+    expect(b.getUserMedia).toHaveBeenCalledTimes(2)
+    expect(b.getUserMedia.mock.calls[0]?.[0].audio).not.toHaveProperty('deviceId')
+    expect(b.getUserMedia.mock.calls[1]?.[0].audio).toMatchObject({ deviceId: { exact: 'usb-mic' } })
+    expect(b.stops[0]).toHaveBeenCalledOnce()
+    expect(b.stops[1]).not.toHaveBeenCalled()
+    expect(b.recording.deviceInfo()?.label).toBe('USB microphone')
+  } finally { await b.recording.dispose() }
+})
+
+it('keeps the acquired default when its label is Bluetooth but no alternative exists', async () => {
+  const b = captureFixture({ labels: ['Headset (Bluetooth)'], enumerateDevices: async () => [
+    input('default', 'Headset (Bluetooth)', 'bt'), input('bt-mic', 'Headset (Bluetooth)', 'bt'),
+  ] })
+  try {
+    await b.recording.preview()
+    expect(b.getUserMedia).toHaveBeenCalledOnce()
+    expect(b.getUserMedia.mock.calls[0]?.[0].audio).not.toHaveProperty('deviceId')
+    expect(b.recording.deviceInfo()?.label).toBe('Headset (Bluetooth)')
+  } finally { await b.recording.dispose() }
+})
+
+it('keeps the system default when input enumeration fails', async () => {
+  const b = captureFixture({ enumerateDevices: async () => { throw new Error('enumeration failed') } })
+  try {
+    await b.recording.preview()
+    expect(b.getUserMedia).toHaveBeenCalledExactlyOnceWith({ audio: { echoCancellation: true,
+      noiseSuppression: true }, video: false })
+  } finally { await b.recording.dispose() }
+})
+
+it('keeps the acquired default when later enumeration fails', async () => {
+  const enumerateDevices = vi.fn(async () => [input('default', '', '')])
+  const b = captureFixture({ labels: ['Headset (Bluetooth)'] })
+  enumerateDevices.mockRejectedValueOnce(new Error('late enumeration failed'))
+  vi.stubGlobal('navigator', { mediaDevices: { getUserMedia: b.getUserMedia, enumerateDevices } })
+  try {
+    await b.recording.preview()
+    expect(b.getUserMedia).toHaveBeenCalledOnce()
+    expect(b.recording.deviceInfo()?.label).toBe('Headset (Bluetooth)')
+  } finally { await b.recording.dispose() }
+})
+
+it('keeps the acquired default when fallback acquisition fails', async () => {
+  const enumerateDevices = vi.fn(async () => [input('default', '', '')])
+  const b = captureFixture({ labels: ['Headset (Bluetooth)'] })
+  enumerateDevices.mockResolvedValueOnce([input('default', '', '')])
+    .mockResolvedValue([input('default', 'Headset (Bluetooth)', 'bt'), input('usb-mic', 'USB microphone', 'usb')])
+  b.getUserMedia.mockImplementationOnce(async () => b.stream)
+    .mockRejectedValueOnce(new DOMException('missing fallback', 'NotFoundError'))
+  vi.stubGlobal('navigator', { mediaDevices: { getUserMedia: b.getUserMedia, enumerateDevices } })
+  try {
+    await b.recording.preview()
+    expect(b.getUserMedia).toHaveBeenCalledTimes(2)
+    expect(b.stops[0]).not.toHaveBeenCalled()
+    expect(b.recording.deviceInfo()?.label).toBe('Headset (Bluetooth)')
+  } finally { await b.recording.dispose() }
+})
+
+it('releases both streams when cancellation arrives during Bluetooth fallback acquisition', async () => {
+  const enumerateDevices = vi.fn(async () => [] as MediaDeviceInfo[])
+  const b = captureFixture({ labels: ['Headset (Bluetooth)', 'USB microphone'] })
+  enumerateDevices.mockResolvedValueOnce([input('default', '', '')])
+    .mockResolvedValue([input('default', 'Headset (Bluetooth)', 'bt'), input('usb-mic', 'USB microphone', 'usb')])
+  const fallback = Promise.withResolvers<typeof b.stream>()
+  b.getUserMedia.mockImplementationOnce(async () => b.stream).mockReturnValueOnce(fallback.promise)
+  vi.stubGlobal('navigator', { mediaDevices: { getUserMedia: b.getUserMedia, enumerateDevices } })
+  try {
+    const previewing = b.recording.preview()
+    const rejected = expect(previewing).rejects.toMatchObject({ kind: 'cancelled' })
+    await vi.waitFor(() => { expect(b.getUserMedia).toHaveBeenCalledTimes(2) })
+    await b.recording.dispose()
+    fallback.resolve(b.streams[1]!)
+    await rejected
+    expect(b.stops[0]).toHaveBeenCalledOnce()
+    expect(b.stops[1]).toHaveBeenCalledOnce()
+  } finally { await b.recording.dispose() }
+})
+
+it('never switches an explicitly selected Bluetooth input', async () => {
+  const enumerateDevices = vi.fn(async () => [input('default', 'Headset (Bluetooth)', 'bt'),
+    input('usb-mic', 'USB microphone', 'usb')])
+  const b = captureFixture({ enumerateDevices })
+  const recording = new Recording(() => {}, 'bt-mic')
+  try {
+    await recording.preview()
+    expect(b.getUserMedia).toHaveBeenCalledExactlyOnceWith({ audio: { deviceId: { exact: 'bt-mic' },
+      echoCancellation: true, noiseSuppression: true }, video: false })
+    expect(enumerateDevices).not.toHaveBeenCalled()
+  } finally { await recording.dispose() }
+})
+
 it('does not create a recorder after cancellation at preview completion', async () => {
   const b = captureFixture(), ready = Promise.withResolvers<undefined>(), proceed = Promise.withResolvers<undefined>()
   const preview = b.recording.preview.bind(b.recording)
